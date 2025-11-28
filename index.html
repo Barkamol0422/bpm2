@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Yurak Galogrammasi — Sketchfab Hologram (auto start + BPM speed)</title>
+
+  <style>
+    :root{ --gap: 0px; }
+    html,body{height:100%;margin:0;background:#000; font-family: Arial, sans-serif; color:#fff}
+    .container{ display:flex; height:100vh; gap:var(--gap); overflow:hidden; }
+
+    /* LEFT: HOLOGRAM (50% width) */
+    .holo-column{ width:50%; height:100%; background:#000; display:flex; align-items:center; justify-content:center; box-sizing:border-box; padding:12px; position:relative; }
+    #threeContainer{ width:100%; height:100%; display:block; background:#000; position:relative; overflow:hidden; }
+
+    /* overlay that pulses to simulate faster animation if viewer cannot change playback rate */
+    #holoOverlay {
+      position:absolute; left:0; top:0; right:0; bottom:0;
+      display:flex; align-items:center; justify-content:center;
+      pointer-events:none; transition: transform 240ms cubic-bezier(.2,.9,.3,1);
+    }
+
+    /* container where the Sketchfab viewer will be inserted (API init uses this) */
+    #sketchfab-holder { width:100%; height:100%; }
+
+    /* RIGHT: HUD / 2D (50% width) */
+    .hud-column{ width:50%; height:100%; background:#fff; color:#042b27; box-sizing:border-box; padding:20px; display:flex; flex-direction:column; gap:14px; align-items:stretch; justify-content:flex-start; }
+
+    .titleBox{ display:flex; gap:12px; align-items:center; justify-content:flex-start; font-weight:700; color:#042b27; }
+    #bpmText{ font-size:18px; color:#b22222; font-weight:700; }
+
+    .status-pill{ margin-left:auto; display:inline-flex; align-items:center; gap:8px; padding:6px 10px; border-radius:999px; background:rgba(0,0,0,0.03); border:1px solid rgba(0,0,0,0.06); color:#042b27; font-size:13px; }
+    .status-dot{ width:10px; height:10px; border-radius:50%; background:#ffb86b; }
+
+    #hudCanvas{ width:100%; height:calc(100% - 170px); border-radius:10px; box-shadow: 0 10px 30px rgba(0,0,0,0.06); background:transparent; }
+
+    .controls{ display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    button{ padding:10px 14px; border-radius:8px; border:1px solid rgba(0,0,0,0.08); background:#f3f3f3; color:#042b27; cursor:pointer; font-weight:600; }
+    button.primary{ background:#042b27; color:#fff; border:none; }
+    .demo-btn{ background:#0ea5ff; color:#fff; border:none; padding:8px 12px; border-radius:8px; font-weight:700; }
+    .demo-btn.secondary{ background:#2fc36b; }
+
+    .readouts{ display:flex; gap:14px; align-items:center; }
+    .readout{ background:#f7fafc; color:#042b27; padding:8px 10px; border-radius:8px; min-width:88px; text-align:center; box-shadow:0 6px 18px rgba(2,18,25,0.03); }
+    .note{ font-size:13px; color:#234; margin-top:6px; }
+
+    @media (max-width:900px){
+      .container{ flex-direction:column; }
+      .holo-column,.hud-column{ width:100%; height:50vh; }
+      #hudCanvas{ height:calc(100% - 120px); }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="holo-column">
+      <div id="threeContainer">
+        <!-- holder for Sketchfab viewer API -->
+        <div id="sketchfab-holder"></div>
+
+        <!-- overlay used to pulse/scale the whole holder on bpm (visual effect only) -->
+        <div id="holoOverlay"></div>
+      </div>
+    </div>
+
+    <div class="hud-column">
+      <div style="display:flex;align-items:center;">
+        <div class="titleBox">🩺 <div style="margin-left:8px">Yurak Galogrammasi</div></div>
+        <div style="flex:1"></div>
+        <div class="status-pill" id="mqStatus">
+          <div class="status-dot" id="statusDot"></div>
+          <div id="statusText">Connecting...</div>
+        </div>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:20px;">
+        <div id="bpmText">BPM: —</div>
+        <div class="controls">
+          <button id="requestBtn" class="primary">BPM ni o'lchash</button>
+          <button id="reqSpo2" class="demo-btn" title="SpO₂ demo">SpO₂</button>
+          <button id="reqTemp" class="demo-btn secondary" title="Temperature demo">Temp</button>
+          <button id="reqEkg" class="demo-btn" title="EKG demo">EKG</button>
+          <button id="manualReset">Qayta ishga tushurish</button>
+        </div>
+      </div>
+
+      <div class="readouts" style="margin-top:8px;">
+        <div class="readout"><div style="font-size:12px;color:#6b7280">SpO₂</div><div id="spo2Val">—</div></div>
+        <div class="readout"><div style="font-size:12px;color:#6b7280">Temp (°C)</div><div id="tempVal">—</div></div>
+        <div class="readout"><div style="font-size:12px;color:#6b7280">EKG</div><div id="ekgVal">—</div></div>
+      </div>
+
+      <canvas id="hudCanvas"></canvas>
+
+      <div class="note">Status: <span id="infoNote">Waiting for ESP response. The page sends a request automatically on connect.</span></div>
+    </div>
+  </div>
+
+<!-- Sketchfab Viewer API script -->
+<script src="https://static.sketchfab.com/api/sketchfab-viewer-1.12.1.js"></script>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+
+<script>
+/* ---------------- Sketchfab embed + viewer API ----------------
+   We'll use the Sketchfab Viewer API to auto-start and attempt to adjust playback speed.
+   - Model UID below: 775d6629622740de8a5ed61a959c7506 (the one you provided)
+   - We init via the Viewer API (client.init(uid, options))
+*/
+const SKFB_UID = '775d6629622740de8a5ed61a959c7506';
+const holder = document.getElementById('sketchfab-holder');
+const holoOverlay = document.getElementById('holoOverlay');
+
+let skApi = null;
+let skHasPlaybackControl = false;
+
+/* initialize Sketchfab viewer */
+(function initSketchfab(){
+  // create an iframe via the viewer API
+  const iframe = document.createElement('iframe');
+  iframe.style.border = '0';
+  iframe.width = '100%';
+  iframe.height = '100%';
+  iframe.allow = 'autoplay; fullscreen; vr; accelerometer; gyroscope; magnetometer; xr-spatial-tracking';
+  // We still use the viewer API init below; appended iframe used internally by API.
+  holder.appendChild(iframe);
+
+  const client = new Sketchfab( iframe );
+
+  client.init( SKFB_UID, {
+    success: function(api){
+      skApi = api;
+      api.start(); // start the viewer
+      // start playing animations if present
+      api.addEventListener('viewerready', function() {
+        // attempt to get animations
+        api.getAnimations(function(err, animations) {
+          // animations: array or undefined depending on viewer version
+          if(!err && animations && animations.length > 0){
+            // play first animation (if needed)
+            try {
+              api.play(animations[0].name || animations[0].uid || animations[0].id);
+            } catch(e){ /* ignore if play signature differs */ }
+          } else {
+            // if no animations, nothing to play; viewer renders static model
+          }
+        });
+
+        // Detect if viewer supports playback rate/time scaling
+        // Many viewer versions expose api.setPlaybackRate or api.setTimeScale — try to detect.
+        skHasPlaybackControl = (typeof api.setPlaybackRate === 'function') || (typeof api.setTimeScale === 'function') || false;
+
+        // keep a reference to api for later control
+        console.log('Sketchfab viewer ready — playbackControl?', skHasPlaybackControl);
+      });
+    },
+    error: function() {
+      console.error('Sketchfab init error');
+    },
+    ui_infos: 0,        // keep some UI (branding will remain)
+    ui_controls: 0,
+    ui_stop: 0,
+    preloader: 1,
+    autospin: 0
+  } );
+})();
+
+/* helper: set playback speed on sketchfab viewer if possible */
+function setSketchfabPlaybackSpeed(factor){
+  if(!skApi) return false;
+  // clamp factor to reasonable bounds
+  const clamped = Math.max(0.2, Math.min(4.0, factor));
+  if(typeof skApi.setPlaybackRate === 'function'){
+    try { skApi.setPlaybackRate(clamped); return true; } catch(e){}
+  }
+  if(typeof skApi.setTimeScale === 'function'){
+    try { skApi.setTimeScale(clamped); return true; } catch(e){}
+  }
+  // some older viewer versions don't provide direct control — fallback false
+  return false;
+}
+
+/* fallback visual pulse if viewer playback not controllable */
+function pulseHoloOverlay(bpm){
+  const base = 1.0;
+  const scale = 1 + Math.min(0.45, (bpm - 60) / 160); // gentle upper bound
+  holoOverlay.style.transform = `scale(${scale})`;
+  holoOverlay.style.transition = 'transform 140ms cubic-bezier(.2,.9,.3,1)';
+  setTimeout(()=> {
+    holoOverlay.style.transform = 'scale(1)';
+    holoOverlay.style.transition = 'transform 320ms cubic-bezier(.25,.8,.3,1)';
+  }, Math.max(120, 60000 / Math.max(30, bpm) * 0.45));
+}
+
+/* ---------------- MQTT as before ---------------- */
+const broker = "wss://609f76c319344841864c5c42bb5a3433.s1.eu.hivemq.cloud:8884/mqtt";
+const options = { username:"Barkamol", password:"Barkamol04222011", reconnectPeriod:2000 };
+const client = mqtt.connect(broker, options);
+
+let bpmValue = null;
+let waitingForBpm = true;
+let autoRequestTimer = null;
+let spo2Value = null, tempValue = null, ekgStatus = null;
+
+function updateMQStatus(s){
+  const text = document.getElementById('statusText');
+  const dot = document.getElementById('statusDot');
+  if(s === 'connected'){ text.innerText='HiveMQ: connected'; dot.style.background='#34d399'; }
+  else if(s === 'disconnected'){ text.innerText='HiveMQ: disconnected'; dot.style.background='#ff6161'; }
+  else if(s === 'connecting'){ text.innerText='HiveMQ: connecting...'; dot.style.background='#ffb86b'; }
+  else if(s === 'error'){ text.innerText='HiveMQ: error'; dot.style.background='#ff3b3b'; }
+}
+
+client.on('connect', () => {
+  updateMQStatus('connected');
+  client.subscribe('heart/bpm');
+  client.subscribe('heart/spo2');
+  client.subscribe('heart/temp');
+  client.subscribe('heart/ekg');
+  requestBPMOnce();
+  if(autoRequestTimer) clearInterval(autoRequestTimer);
+  autoRequestTimer = setInterval(()=>{ if(waitingForBpm) requestBPMOnce(); }, 3000);
+});
+client.on('reconnect', ()=> updateMQStatus('connecting'));
+client.on('close', ()=> updateMQStatus('disconnected'));
+client.on('offline', ()=> updateMQStatus('disconnected'));
+client.on('error', (err)=> { console.error(err); updateMQStatus('error'); });
+
+client.on('message', (topic, message) => {
+  const txt = message.toString();
+  if(topic === 'heart/bpm'){
+    const v = parseInt(txt);
+    if(!Number.isNaN(v) && v > 20 && v < 300){
+      bpmValue = v;
+      waitingForBpm = false;
+      document.getElementById('bpmText').innerText = "BPM: " + bpmValue;
+      document.getElementById('infoNote').innerText = 'BPM received from ESP at ' + (new Date()).toLocaleTimeString();
+
+      // try to set playback speed on the Sketchfab viewer
+      // mapping strategy: 60 bpm => 1.0; linear mapping (bpm/60).
+      const desiredFactor = bpmValue / 60;
+      const ok = setSketchfabPlaybackSpeed(desiredFactor);
+      if(!ok){
+        // fallback pulsing overlay so user sees reaction to BPM
+        pulseHoloOverlay(bpmValue);
+      }
+      if(autoRequestTimer){ clearInterval(autoRequestTimer); autoRequestTimer = null; }
+    }
+  } else if(topic === 'heart/spo2'){
+    const v = parseFloat(txt); if(!isNaN(v)){ spo2Value = v; document.getElementById('spo2Val').innerText = spo2Value + '%'; }
+  } else if(topic === 'heart/temp'){
+    const v = parseFloat(txt); if(!isNaN(v)){ tempValue = v; document.getElementById('tempVal').innerText = tempValue.toFixed(1) + '°C'; }
+  } else if(topic === 'heart/ekg'){
+    ekgStatus = txt; document.getElementById('ekgVal').innerText = ekgStatus;
+  }
+});
+
+/* publish helper */
+function publishTopic(t,p){ if(client && client.connected) client.publish(t,p,{qos:0}, e=> e && console.warn(e)); }
+
+/* request BPM */
+function requestBPMOnce(){
+  if(client && client.connected){
+    client.publish('heart/request','ping',{qos:0}, (err)=>{
+      if(err) document.getElementById('infoNote').innerText = 'Request failed: ' + err.message;
+      else { waitingForBpm = true; document.getElementById('infoNote').innerText = 'Requested BPM from ESP — waiting for reply...'; }
+    });
+  } else {
+    document.getElementById('infoNote').innerText = 'MQTT not connected yet — will request when connected.';
+  }
+}
+
+/* demo button handlers (same as earlier) */
+document.getElementById('requestBtn').addEventListener('click', ()=> requestBPMOnce());
+document.getElementById('manualReset').addEventListener('click', ()=>{
+  bpmValue = null; waitingForBpm = true;
+  document.getElementById('bpmText').innerText = "BPM: —";
+  document.getElementById('infoNote').innerText = 'Manual reset. Press "Request BPM" to ask ESP again.';
+  if(autoRequestTimer) clearInterval(autoRequestTimer);
+  autoRequestTimer = setInterval(()=>{ if(waitingForBpm) requestBPMOnce(); }, 3000);
+});
+document.getElementById('reqSpo2').addEventListener('click', ()=>{
+  publishTopic('heart/request_spo2','ping'); document.getElementById('infoNote').innerText='Requested SpO₂...';
+  setTimeout(()=> { if(!spo2Value){ spo2Value = 95 + Math.round(Math.random()*3); document.getElementById('spo2Val').innerText = spo2Value + '%'; document.getElementById('infoNote').innerText='Demo SpO₂: '+spo2Value+'%'; } },700);
+});
+document.getElementById('reqTemp').addEventListener('click', ()=>{
+  publishTopic('heart/request_temp','ping'); document.getElementById('infoNote').innerText='Requested Temp...';
+  setTimeout(()=> { if(!tempValue){ tempValue = Math.round((36.2 + Math.random()*1.2)*10)/10; document.getElementById('tempVal').innerText = tempValue.toFixed(1) + '°C'; document.getElementById('infoNote').innerText='Demo Temp: '+tempValue.toFixed(1)+'°C'; } },900);
+});
+document.getElementById('reqEkg').addEventListener('click', ()=>{
+  publishTopic('heart/request_ekg','ping'); document.getElementById('infoNote').innerText='Requested EKG...';
+  setTimeout(()=> { if(!ekgStatus){ const s=['Normal','Sinus rhythm','Arrhythmia detected']; ekgStatus = s[Math.floor(Math.random()*s.length)]; document.getElementById('ekgVal').innerText = ekgStatus; document.getElementById('infoNote').innerText='Demo EKG: '+ekgStatus; } },1100);
+});
+
+/* ================= HUD canvas (same as earlier) ================= */
+const hudCanvas = document.getElementById('hudCanvas');
+const hudCtx = hudCanvas.getContext('2d');
+function resizeHUD(){ const rect = hudCanvas.getBoundingClientRect(); const DPR = devicePixelRatio || 1; hudCanvas.width = Math.floor(rect.width * DPR); hudCanvas.height = Math.floor(rect.height * DPR); hudCanvas.style.width = rect.width + 'px'; hudCanvas.style.height = rect.height + 'px'; hudCtx.setTransform(DPR,0,0,DPR,0,0); }
+resizeHUD(); window.addEventListener('resize', resizeHUD);
+function drawHUD(){ const w = hudCanvas.width / (devicePixelRatio||1); const h = hudCanvas.height / (devicePixelRatio||1); hudCtx.clearRect(0,0,w,h); hudCtx.font='700 28px Arial'; hudCtx.fillStyle='#042b27'; hudCtx.fillText('BPM',12,38); hudCtx.font='700 44px Arial'; hudCtx.fillStyle='#b22222'; hudCtx.fillText(bpmValue ? String(bpmValue) : '—',12,90); hudCtx.font='500 14px Arial'; hudCtx.fillStyle='#234'; hudCtx.fillText(bpmValue ? 'beats per minute' : 'waiting for BPM…',12,112); hudCtx.font='600 14px Arial'; hudCtx.fillStyle='#042b27'; hudCtx.fillText('SpO₂: ' + (spo2Value ? spo2Value + '%' : '—'),12,148); hudCtx.fillText('Temp: ' + (tempValue ? tempValue.toFixed(1) + '°C' : '—'),160,148); hudCtx.fillText('EKG: ' + (ekgStatus ? ekgStatus : '—'),320,148); const wfX=12,wfY=170,wfW=w-24,wfH=h-200; hudCtx.beginPath(); const samples=220; const t=performance.now()*0.002; const baseFreq = bpmValue ? (bpmValue/60)*1.6 : 1.2; for(let i=0;i<=samples;i++){ const x=wfX+(i/samples)*wfW; const phase = t*baseFreq*2*Math.PI + i*0.12; const amp = Math.sin(phase)*(bpmValue ? (0.6 + 0.6*(bpmValue/140)) : 0.5); const y = wfY + wfH*0.5 + amp*wfH*0.22; if(i===0) hudCtx.moveTo(x,y); else hudCtx.lineTo(x,y); } hudCtx.lineWidth=2.0; hudCtx.strokeStyle='rgba(3,45,40,0.85)'; hudCtx.stroke(); hudCtx.font='400 12px Arial'; hudCtx.fillStyle='rgba(3,45,40,0.6)'; hudCtx.fillText('MQTT-synchronized 2D HUD — press Request BPM to poll ESP',12,h-10); }
+function animateHUD(){ requestAnimationFrame(animateHUD); drawHUD(); } animateHUD();
+
+/* responsive: keep holder/full size correct */
+function resizeEverything(){ resizeHUD(); const rect = document.getElementById('sketchfab-holder').getBoundingClientRect(); /* nothing else to do */ }
+window.addEventListener('resize', resizeEverything);
+setTimeout(resizeEverything,120);
+
+/* initial */
+document.getElementById('bpmText').innerText = "BPM: —";
+updateMQStatus('connecting');
+
+</script>
+</body>
+</html>
